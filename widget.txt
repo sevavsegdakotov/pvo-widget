@@ -1,0 +1,367 @@
+<script data-drone-flight data-count="9">
+(() => {
+  'use strict';
+
+  const count = Number.parseInt(document.currentScript?.dataset.count, 10);
+  const desktopCount = Math.max(3, Math.min(24, Number.isNaN(count) ? 9 : count));
+  const layerId = 'drone-flight-overlay';
+  const instanceKey = Symbol.for('sevavsegdakotov.drone-flight.v2');
+
+  function mount() {
+    if (document.getElementById(layerId) || !window.Path2D) return;
+    document[instanceKey]?.();
+
+    // Decorative silhouettes, with the nose pointing up in each drawing.
+    const silhouettes = [
+      // Valkyrie: swept flying wing with a broad, shallow center.
+      'M0 -23 L13 -22 48 -5 47 7 11 1 11 8 -11 8 -11 1 -47 7 -48 -5 -13 -22Z',
+      // Bayraktar TB2: long straight wings and a twin-boom tail.
+      'M0 -43 Q5 -42 6 -29 L11 -22 49 -20 49 -15 12 -15 10 5 10 22 1 18 -1 18 -10 22 -10 5 -12 -15 -49 -15 -49 -20 -11 -22 -6 -29 Q-5 -42 0 -43Z M-7 -15 L-5 -15 -3 -5 3 -5 5 -15 7 -15 7 13 -7 13Z',
+      // Strizh: thin forward section and a broad swept wing.
+      'M0 -49 Q4 -46 4 -39 L6 -36 7 -31 5 -30 6 -8 19 17 20 41 5 40 4 55 -4 55 -5 40 -20 41 -19 17 -6 -8 -5 -30 -7 -31 -6 -36 -4 -39 Q-4 -46 0 -49Z',
+    ].map(path => new Path2D(path));
+    const siteControls = 'a, button, input, select, textarea, label, summary, dialog, iframe,'
+      + ' audio[controls], video[controls], [popover],'
+      + ' [contenteditable], [tabindex]:not([tabindex="-1"]), [role="button"], [role="link"],'
+      + ' [role="menuitem"], [role="tab"], [role="checkbox"], [role="switch"]';
+    const ink = '#123b60';
+    const fireColors = ['#fff0aa', '#ffc350', '#ff833a', '#ef4922'];
+    const blastDuration = 0.65;
+
+    const layer = document.createElement('canvas');
+    const ctx = layer.getContext('2d');
+    if (!ctx) return;
+
+    layer.id = layerId;
+    layer.width = layer.height = 1;
+    layer.setAttribute('aria-hidden', 'true');
+    const styles = {
+      all: 'initial',
+      display: 'block',
+      position: 'fixed',
+      inset: '0',
+      width: '100%',
+      height: '100%',
+      'pointer-events': 'none',
+      'z-index': '2147483000',
+    };
+    for (const [name, value] of Object.entries(styles)) {
+      layer.style.setProperty(name, value, 'important');
+    }
+    document.body.append(layer);
+
+    const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const coarsePointer = window.matchMedia('(pointer: coarse)');
+    const listeners = new AbortController();
+    const { signal } = listeners;
+    const margin = 52;
+    const random = (min, max) => min + Math.random() * (max - min);
+    let bounds;
+    const drones = [];
+    let blasts = [];
+    let glowSprite;
+    let frame = null;
+    let previousTime = null;
+    let nextDraw = null;
+    let needsResize = true;
+    let touchInput = false;
+
+    function resize() {
+      const width = layer.clientWidth;
+      const height = layer.clientHeight;
+      if (!width || !height) return false;
+      const mobile = width < 600 || coarsePointer.matches;
+      const deviceScale = window.devicePixelRatio || 1;
+      // Limit the backing store on high-density phones and large monitors.
+      const scale = Math.min(deviceScale, mobile ? 1.25 : 2, Math.sqrt(2100000 / (width * height)));
+      const pixelWidth = Math.max(1, Math.floor(width * scale));
+      const pixelHeight = Math.max(1, Math.floor(height * scale));
+      if (layer.width !== pixelWidth) layer.width = pixelWidth;
+      if (layer.height !== pixelHeight) layer.height = pixelHeight;
+      ctx.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
+
+      const oldBounds = bounds;
+      bounds = { width, height, deviceScale, mobile };
+      const amount = mobile ? Math.max(3, Math.round(desktopCount / 2)) : desktopCount;
+      if (oldBounds) {
+        for (const item of [...drones, ...blasts]) {
+          item.x *= width / oldBounds.width;
+          item.y *= height / oldBounds.height;
+        }
+      }
+      if (drones.length > amount) drones.length = amount;
+
+      const columns = Array.from({ length: amount }, (_, i) => i);
+      if (drones.length < amount) {
+        for (let i = columns.length - 1; i > 0; i--) {
+          const other = Math.floor(random(0, i + 1));
+          [columns[i], columns[other]] = [columns[other], columns[i]];
+        }
+        for (let i = drones.length; i < amount; i++) {
+          drones.push({
+            x: ((columns[i] + random(0.25, 0.75)) / amount) * width,
+            y: ((i + random(0.25, 0.75)) / amount) * height,
+            shape: silhouettes[i % silhouettes.length],
+            size: 0,
+            sizeFactor: Math.random(),
+            fall: random(12, 24),
+            drift: random(8, 18),
+            phase: random(0, 2 * Math.PI),
+            opacity: 0,
+            opacityFactor: Math.random(),
+            angle: 0,
+            respawnIn: 0,
+          });
+        }
+      }
+      for (const drone of drones) {
+        drone.size = mobile ? 56 + 11 * drone.sizeFactor : 62 + 24 * drone.sizeFactor;
+        drone.opacity = mobile ? 0.66 + 0.13 * drone.opacityFactor : 0.69 + 0.18 * drone.opacityFactor;
+      }
+      return true;
+    }
+
+    function drawDrone(drone, dt) {
+      const { width, height } = bounds;
+      if (drone.respawnIn > 0) {
+        drone.respawnIn = Math.max(0, drone.respawnIn - dt);
+        if (drone.respawnIn > 0) return;
+        // Re-enter near an edge, away from the previous click.
+        drone.x = random(0.08, 0.92) * width;
+        drone.y = -margin;
+      }
+
+      drone.phase += dt * 0.82;
+      const vx = drone.drift + 6 * Math.sin(drone.phase);
+      drone.x += vx * dt;
+      drone.y += drone.fall * dt;
+      if (drone.x > width + margin) drone.x = -margin;
+      if (drone.y > height + margin) {
+        drone.y = -margin;
+        drone.x = random(0, width);
+      }
+      drone.angle = Math.atan2(vx, -drone.fall) + 0.15 * Math.sin(drone.phase);
+
+      ctx.save();
+      ctx.translate(drone.x, drone.y);
+      ctx.rotate(drone.angle);
+      ctx.scale(drone.size / 100, drone.size / 100);
+      ctx.globalAlpha = drone.opacity;
+      ctx.fillStyle = ink;
+      ctx.strokeStyle = '#e3f2ff';
+      ctx.lineWidth = 2.4;
+      ctx.lineJoin = 'round';
+      ctx.fill(drone.shape, 'evenodd');
+      ctx.stroke(drone.shape);
+      ctx.restore();
+    }
+
+    function burst(drone) {
+      const { mobile } = bounds;
+      const shardCount = mobile ? 6 : 9;
+      const pieces = Array.from({ length: mobile ? 16 : 28 }, (_, i) => {
+        const angle = i * 2.39996 + random(-0.2, 0.2);
+        const speed = random(45, 205);
+        return {
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          rotation: angle,
+          spin: random(-12, 12),
+          size: random(2, 7),
+          color: i < shardCount ? ink : fireColors[i % fireColors.length],
+          shard: i < shardCount,
+        };
+      });
+      const flameCount = mobile ? 5 : 7;
+      const flames = Array.from({ length: flameCount }, (_, i) => {
+        const angle = i * (2 * Math.PI / flameCount) + random(-0.2, 0.2);
+        const reach = random(15, 29);
+        return { angle, x: Math.cos(angle) * reach, y: Math.sin(angle) * reach, size: random(7, 13) };
+      });
+      blasts.push({ x: drone.x, y: drone.y, age: 0, flames, pieces });
+      drone.respawnIn = blastDuration + random(0.2, 0.6);
+    }
+
+    function createGlowSprite() {
+      const sprite = document.createElement('canvas');
+      const radius = 74;
+      sprite.width = sprite.height = radius * 2;
+      const spriteCtx = sprite.getContext('2d');
+      if (!spriteCtx) return null;
+      const glow = spriteCtx.createRadialGradient(radius, radius, 0, radius, radius, radius);
+      glow.addColorStop(0, '#fff7cf');
+      glow.addColorStop(0.22, '#ffc24c');
+      glow.addColorStop(0.52, '#ff751be0');
+      glow.addColorStop(1, '#e4341300');
+      spriteCtx.fillStyle = glow;
+      spriteCtx.fillRect(0, 0, sprite.width, sprite.height);
+      return sprite;
+    }
+
+    function drawBlast({ x, y, age, flames, pieces }) {
+      const progress = age / blastDuration;
+      const radius = 13 + 61 * Math.sqrt(progress);
+      if (glowSprite === undefined) glowSprite = createGlowSprite();
+      ctx.save();
+      ctx.globalAlpha = Math.pow(1 - progress, 2);
+      if (glowSprite) ctx.drawImage(glowSprite, x - radius, y - radius, radius * 2, radius * 2);
+      const fireAge = Math.min(1, age / 0.32);
+      if (fireAge < 1) {
+        ctx.globalAlpha = (1 - fireAge) * 0.85;
+        const spread = 0.23 + fireAge * 0.77;
+        for (const flame of flames) {
+          const fx = x + flame.x * spread;
+          const fy = y + flame.y * spread - 11 * fireAge;
+          ctx.beginPath();
+          ctx.ellipse(fx, fy, flame.size * spread, flame.size * spread * 0.62, flame.angle, 0, Math.PI * 2);
+          ctx.fillStyle = '#ff6827';
+          ctx.fill();
+          ctx.beginPath();
+          ctx.ellipse((x + fx) / 2, (y + fy) / 2, flame.size * spread * 0.78, flame.size * spread * 0.45, flame.angle, 0, Math.PI * 2);
+          ctx.fillStyle = '#ffe087';
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+
+      const travel = age / (1 + age);
+      for (const piece of pieces) {
+        const px = x + piece.vx * travel;
+        const py = y + piece.vy * travel + 80 * age * age;
+        const size = piece.size * (1 - 0.65 * progress);
+        ctx.save();
+        ctx.globalAlpha = 1 - progress;
+        ctx.translate(px, py);
+        ctx.rotate(piece.rotation + piece.spin * age);
+        ctx.fillStyle = piece.color;
+        if (piece.shard) {
+          ctx.beginPath();
+          ctx.moveTo(-size, -size * 0.25);
+          ctx.lineTo(size * 0.7, -size * 0.5);
+          ctx.lineTo(size * 0.3, size * 0.7);
+          ctx.closePath();
+          ctx.fill();
+        } else {
+          ctx.fillRect(-size * 0.9, -size * 0.2, size * 1.8, size * 0.4);
+        }
+        ctx.restore();
+      }
+    }
+
+    function draw(time) {
+      if (!layer.isConnected) {
+        dispose();
+        return;
+      }
+      frame = requestAnimationFrame(draw);
+      if (needsResize || bounds?.deviceScale !== (window.devicePixelRatio || 1)) {
+        if (!resize()) return;
+        needsResize = false;
+        nextDraw = null;
+      }
+
+      // Keep time in milliseconds so flight speed stays the same at either frame rate.
+      if (nextDraw !== null && time + 0.75 < nextDraw) return;
+      const interval = 1000 / (bounds.mobile ? 30 : 60);
+      nextDraw = Math.max(time, (nextDraw ?? time) + interval);
+      const dt = previousTime === null ? 0 : Math.min((time - previousTime) / 1000, 0.05);
+      previousTime = time;
+      ctx.clearRect(0, 0, bounds.width, bounds.height);
+      for (const drone of drones) drawDrone(drone, dt);
+      if (blasts.length) {
+        for (const blast of blasts) {
+          blast.age += dt;
+          if (blast.age < blastDuration) drawBlast(blast);
+        }
+        blasts = blasts.filter(blast => blast.age < blastDuration);
+      }
+    }
+
+    function handleClick(event) {
+      const padding = event.pointerType === 'touch' || touchInput ? 11 : 6;
+      touchInput = false;
+      if (frame === null || needsResize || document.hidden || motion.matches
+          || event.defaultPrevented || !event.detail || event.button !== 0) return;
+      if (event.composedPath().some(node => node instanceof Element && node.matches(siteControls))) return;
+      if (window.getSelection()?.type === 'Range') return;
+
+      const rect = layer.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const x = (event.clientX - rect.left) * bounds.width / rect.width;
+      const y = (event.clientY - rect.top) * bounds.height / rect.height;
+
+      // Test each outline in its local coordinates, from front to back.
+      ctx.save();
+      ctx.resetTransform();
+      ctx.lineJoin = 'round';
+      for (let i = drones.length - 1; i >= 0; i--) {
+        const drone = drones[i];
+        if (drone.respawnIn > 0) continue;
+        const localScale = 100 / drone.size;
+        const dx = (x - drone.x) * localScale;
+        const dy = (y - drone.y) * localScale;
+        if (dx * dx + dy * dy > (56 + padding * localScale) ** 2) continue;
+        const cos = Math.cos(drone.angle);
+        const sin = Math.sin(drone.angle);
+        const localX = dx * cos + dy * sin;
+        const localY = dy * cos - dx * sin;
+        ctx.lineWidth = 2 * padding * localScale;
+        if (ctx.isPointInPath(drone.shape, localX, localY, 'evenodd')
+            || ctx.isPointInStroke(drone.shape, localX, localY)) {
+          burst(drone);
+          break;
+        }
+      }
+      ctx.restore();
+    }
+
+    function pause() {
+      if (frame !== null) cancelAnimationFrame(frame);
+      frame = nextDraw = previousTime = null;
+      blasts = [];
+      touchInput = false;
+      layer.style.setProperty('visibility', 'hidden', 'important');
+    }
+
+    function updateMotion() {
+      if (document.hidden || motion.matches) {
+        pause();
+        return;
+      }
+      layer.style.setProperty('visibility', 'visible', 'important');
+      if (frame === null) {
+        needsResize = true;
+        frame = requestAnimationFrame(draw);
+      }
+    }
+
+    function queueResize() {
+      needsResize = true;
+    }
+
+    function dispose() {
+      pause();
+      listeners.abort();
+      delete document[instanceKey];
+    }
+
+    document[instanceKey] = dispose;
+    window.addEventListener('resize', queueResize, { passive: true, signal });
+    // Mobile WebKit needs a body listener to deliver taps on non-interactive content.
+    document.body.addEventListener('click', () => {}, { passive: true, signal });
+    window.addEventListener('pointerdown', event => {
+      if (event.isPrimary) touchInput = event.pointerType === 'touch';
+    }, { capture: true, passive: true, signal });
+    window.addEventListener('click', handleClick, { signal });
+    window.addEventListener('pagehide', pause, { signal });
+    window.addEventListener('pageshow', updateMotion, { signal });
+    document.addEventListener('visibilitychange', updateMotion, { signal });
+    motion.addEventListener('change', updateMotion, { signal });
+    coarsePointer.addEventListener('change', queueResize, { signal });
+    updateMotion();
+  }
+
+  if (document.body) mount();
+  else document.addEventListener('DOMContentLoaded', mount, { once: true });
+})();
+</script>
